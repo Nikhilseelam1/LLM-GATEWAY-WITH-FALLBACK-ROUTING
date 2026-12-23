@@ -1,11 +1,6 @@
-"""Configuration: env settings + hot-reloadable YAML policy.
 
-`Settings` holds process-level env config (ports, Redis URL, secrets).
-`GatewayConfig` is the policy (providers, models, teams, limits) loaded from
-YAML and swappable at runtime — the `ConfigStore` watches the file and
-atomically replaces the in-memory config on change (no restart, no dropped
-requests).
-"""
+"""Configuration: env settings + hot-reloadable YAML policy."""
+
 from __future__ import annotations
 
 import asyncio
@@ -20,7 +15,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 logger = logging.getLogger("gateway.config")
 
 
-# ── Process settings (env) ─────────────────────────────────────────────────
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -36,19 +30,15 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
 
     admin_api_key: str = "changeme-admin-key"
-
-    # Tracing is opt-in: the console exporter is noisy and serializes stdout
-    # under load. Set OTEL_ENABLED=1 (or wire an OTLP endpoint) to turn it on.
     otel_enabled: bool = False
 
 
 settings = Settings()
 
 
-# ── Policy domain models ────────────────────────────────────────────────────
 class Pricing(BaseModel):
-    input: float = 0.0   # USD per 1M input tokens
-    output: float = 0.0  # USD per 1M output tokens
+    input: float = 0.0
+    output: float = 0.0
 
 
 class ProviderConfig(BaseModel):
@@ -60,7 +50,7 @@ class ProviderConfig(BaseModel):
 
 class ModelConfig(BaseModel):
     provider: str
-    provider_model: str | None = None   # defaults to the logical name
+    provider_model: str | None = None
     tier: str = "frontier"
     pricing: Pricing = Field(default_factory=Pricing)
 
@@ -77,10 +67,9 @@ class Budget(BaseModel):
 
 
 class Enrichment(BaseModel):
-    """Per-team policy injected into every request before it hits a provider."""
-    system_prefix: str = ""   # prepended as a system message (standard prompt/policy)
-    disclaimer: str = ""      # appended as a trailing system instruction (compliance)
-    banned_phrases: list[str] = Field(default_factory=list)  # simple content filter
+    system_prefix: str = ""
+    disclaimer: str = ""
+    banned_phrases: list[str] = Field(default_factory=list)
 
 
 class TeamConfig(BaseModel):
@@ -113,8 +102,12 @@ class HealthCheckConfig(BaseModel):
 
 class Resilience(BaseModel):
     retry: RetryConfig = Field(default_factory=RetryConfig)
-    circuit_breaker: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig)
-    health_check: HealthCheckConfig = Field(default_factory=HealthCheckConfig)
+    circuit_breaker: CircuitBreakerConfig = Field(
+        default_factory=CircuitBreakerConfig
+    )
+    health_check: HealthCheckConfig = Field(
+        default_factory=HealthCheckConfig
+    )
 
 
 class GatewayConfig(BaseModel):
@@ -124,51 +117,66 @@ class GatewayConfig(BaseModel):
     resilience: Resilience = Field(default_factory=Resilience)
     teams: list[TeamConfig] = Field(default_factory=list)
 
-    # -- convenience lookups --
     def team_by_key(self, api_key: str) -> TeamConfig | None:
-        for t in self.teams:
-            if t.api_key == api_key:
-                return t
+        for team in self.teams:
+            if team.api_key == api_key:
+                return team
         return None
 
     def team_by_id(self, team_id: str) -> TeamConfig | None:
-        for t in self.teams:
-            if t.id == team_id:
-                return t
+        for team in self.teams:
+            if team.id == team_id:
+                return team
         return None
 
     def resolve_chain(self, model: str) -> list[str]:
-        """Ordered models to attempt: requested first, then its tier's chain."""
         mc = self.models.get(model)
         chain: list[str] = [model] if mc else []
+
         if mc:
-            for m in self.fallback_chains.get(mc.tier, []):
-                if m != model and m in self.models and m not in chain:
-                    chain.append(m)
+            for fallback in self.fallback_chains.get(mc.tier, []):
+                if (
+                    fallback != model
+                    and fallback in self.models
+                    and fallback not in chain
+                ):
+                    chain.append(fallback)
+
         return chain
 
 
 def load_config(path: str) -> GatewayConfig:
     with open(path, "r", encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
+
+    for team in raw.get("teams", []):
+        env_name = team.pop("api_key_env", None)
+
+        if env_name:
+            team["api_key"] = os.environ.get(env_name, "")
+
+        if not team.get("api_key"):
+            raise ValueError(
+                f"Missing API key environment variable: {env_name}"
+            )
+
     return GatewayConfig(**raw)
 
 
 class ConfigStore:
-    """Holds the live config and hot-reloads it when the YAML file changes."""
+    """Holds the live config and hot-reloads the YAML policy."""
 
     def __init__(self, path: str):
         self.path = path
         self._config = load_config(path)
         self._task: asyncio.Task | None = None
-        self._hooks: list = []   # callables(GatewayConfig) run after each (re)load
+        self._hooks: list = []
 
     @property
     def config(self) -> GatewayConfig:
         return self._config
 
     def on_reload(self, hook) -> None:
-        """Register a callback invoked with the new config after each reload."""
         self._hooks.append(hook)
 
     def _run_hooks(self) -> None:
@@ -181,19 +189,27 @@ class ConfigStore:
     def reload(self) -> None:
         try:
             self._config = load_config(self.path)
-            logger.info("config reloaded from %s (%d teams, %d models)",
-                        self.path, len(self._config.teams), len(self._config.models))
+            logger.info(
+                "config reloaded from %s (%d teams, %d models)",
+                self.path,
+                len(self._config.teams),
+                len(self._config.models),
+            )
             self._run_hooks()
-        except Exception as e:  # keep serving the old config on a bad edit
-            logger.error("config reload failed, keeping previous: %s", e)
+        except Exception as e:
+            logger.error(
+                "config reload failed, keeping previous: %s", e
+            )
 
     async def watch(self) -> None:
-        """Background task: reload on file change (debounced by watchfiles)."""
         try:
             from watchfiles import awatch
         except ImportError:
-            logger.warning("watchfiles not installed; hot reload disabled")
+            logger.warning(
+                "watchfiles not installed; hot reload disabled"
+            )
             return
+
         abspath = os.path.abspath(self.path)
         async for _ in awatch(os.path.dirname(abspath) or "."):
             self.reload()
